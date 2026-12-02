@@ -979,7 +979,8 @@ export async function dbGetPrinterPrintHistory(printerId: string, limit = 20): P
 
 export async function dbUpsertDiscoveredPrinters(
   kioskId: string,
-  discoveredList: Array<Record<string, any>>
+  discoveredList: Array<Record<string, any>>,
+  organizationId?: string
 ): Promise<{ updatedCount: number; addedCount: number; printers: DbPrinter[] }> {
   if (!isConfigured() || !Array.isArray(discoveredList) || discoveredList.length === 0) {
     return { updatedCount: 0, addedCount: 0, printers: [] };
@@ -1059,6 +1060,7 @@ export async function dbUpsertDiscoveredPrinters(
         if (hardwareId && !match.hardware_id) updates.hardware_id = hardwareId;
         if (item.capabilities) updates.capabilities = item.capabilities;
         if (isPantum || item.is_default) updates.is_default = true;
+        if (!match.organization_id && organizationId) updates.organization_id = organizationId;
 
         await dbUpdatePrinter(match.id, updates);
         store.updatePrinter(match.id, updates as any);
@@ -1087,7 +1089,7 @@ export async function dbUpsertDiscoveredPrinters(
           const isDefault = existingPrinters.length === 0;
 
           const created = await dbCreatePrinter({
-            organization_id: item.organization_id || null,
+            organization_id: item.organization_id || organizationId || null,
             kiosk_id: kioskId,
             printer_name: printerName,
             display_name: item.display_name || printerName,
@@ -1919,7 +1921,7 @@ export async function dbSelectBestPrinterForJob(
     .neq('status', 'OFFLINE');
 
   if (organizationId) {
-    query = query.eq('organization_id', organizationId);
+    query = query.or(`organization_id.eq.${organizationId},organization_id.is.null`);
   }
 
   const { data: printers, error } = await query.order('priority', { ascending: true });
@@ -1927,6 +1929,8 @@ export async function dbSelectBestPrinterForJob(
   if (error || !printers || printers.length === 0) {
     return { printer: null, error: 'No ready printers available for this kiosk.' };
   }
+
+  const isQueueable = (p: DbPrinter) => p.status === 'READY' || p.status === 'BUSY';
 
   // 1. Check Server-Side Routing Table for this kiosk
   const routing = await dbGetRouting(kioskId);
@@ -1936,7 +1940,7 @@ export async function dbSelectBestPrinterForJob(
     // A. Check Primary Color Printer
     if (routing?.color_primary_printer_id) {
       const primary = printers.find((p) => p.id === routing.color_primary_printer_id);
-      if (primary && primary.status === 'READY' && (!isDuplex || primary.supports_duplex)) {
+      if (primary && isQueueable(primary) && (!isDuplex || primary.supports_duplex)) {
         chosen = primary;
       }
     }
@@ -1944,14 +1948,16 @@ export async function dbSelectBestPrinterForJob(
     // B. Check Backup Color Printer (Failover)
     if (!chosen && routing?.auto_backup_enabled && routing.color_backup_printer_id) {
       const backup = printers.find((p) => p.id === routing.color_backup_printer_id);
-      if (backup && backup.supports_color && backup.status === 'READY' && (!isDuplex || backup.supports_duplex)) {
+      if (backup && backup.supports_color && isQueueable(backup) && (!isDuplex || backup.supports_duplex)) {
         chosen = backup;
       }
     }
 
-    // C. Any ready Color printer on this kiosk
+    // C. Any ready/busy Color printer on this kiosk (prefer READY first)
     if (!chosen) {
-      chosen = printers.find((p) => p.supports_color && p.status === 'READY' && (!isDuplex || p.supports_duplex));
+      chosen =
+        printers.find((p) => p.supports_color && p.status === 'READY' && (!isDuplex || p.supports_duplex)) ||
+        printers.find((p) => p.supports_color && isQueueable(p) && (!isDuplex || p.supports_duplex));
     }
 
     if (!chosen) {
@@ -1967,7 +1973,7 @@ export async function dbSelectBestPrinterForJob(
     // A. Check Primary B&W Printer
     if (routing?.bw_primary_printer_id) {
       const primary = printers.find((p) => p.id === routing.bw_primary_printer_id);
-      if (primary && primary.status === 'READY' && (!isDuplex || primary.supports_duplex)) {
+      if (primary && isQueueable(primary) && (!isDuplex || primary.supports_duplex)) {
         chosen = primary;
       }
     }
@@ -1975,19 +1981,23 @@ export async function dbSelectBestPrinterForJob(
     // B. Check Backup B&W Printer (Failover)
     if (!chosen && routing?.auto_backup_enabled && routing.bw_backup_printer_id) {
       const backup = printers.find((p) => p.id === routing.bw_backup_printer_id);
-      if (backup && backup.status === 'READY' && (!isDuplex || backup.supports_duplex)) {
+      if (backup && isQueueable(backup) && (!isDuplex || backup.supports_duplex)) {
         chosen = backup;
       }
     }
 
-    // C. Any ready B&W printer
+    // C. Any ready/busy B&W printer (prefer READY first)
     if (!chosen) {
-      chosen = printers.find((p) => !p.supports_color && p.status === 'READY' && (!isDuplex || p.supports_duplex));
+      chosen =
+        printers.find((p) => !p.supports_color && p.status === 'READY' && (!isDuplex || p.supports_duplex)) ||
+        printers.find((p) => !p.supports_color && isQueueable(p) && (!isDuplex || p.supports_duplex));
     }
 
     // D. Safe Color fallback for B&W job (Color printer can safely print monochrome)
     if (!chosen) {
-      chosen = printers.find((p) => p.status === 'READY' && (!isDuplex || p.supports_duplex));
+      chosen =
+        printers.find((p) => p.status === 'READY' && (!isDuplex || p.supports_duplex)) ||
+        printers.find((p) => isQueueable(p) && (!isDuplex || p.supports_duplex));
     }
 
     if (!chosen) {

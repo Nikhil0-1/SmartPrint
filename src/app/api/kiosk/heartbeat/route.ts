@@ -118,7 +118,7 @@ export async function POST(request: Request) {
     let printersSynced = 0;
     if (Array.isArray(payload.printers) && payload.printers.length > 0) {
       try {
-        const result = await dbUpsertDiscoveredPrinters(kioskId, payload.printers);
+        const result = await dbUpsertDiscoveredPrinters(kioskId, payload.printers, kiosk.organization_id || undefined);
         store.upsertDiscoveredPrinters(kioskId, payload.printers);
         printersSynced = result.updatedCount + result.addedCount;
       } catch (prErr) {
