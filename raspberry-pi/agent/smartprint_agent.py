@@ -12,6 +12,7 @@ import time
 import json
 import signal
 import logging
+import threading
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -230,6 +231,10 @@ class SmartPrintAgent:
         self.doc_mgr = DocumentManager(state_dir=state_dir)
         self.routing_config: Dict[str, Any] = {}
         self.running = True
+        self._scheduler_lock = threading.Lock()
+        self._queue_locks: Dict[str, threading.Lock] = {}
+        self._active_jobs: Dict[str, str] = {}
+        self._worker_threads: Dict[str, threading.Thread] = {}
 
         # Register OS signal handlers for graceful shutdown
         signal.signal(signal.SIGTERM, self._handle_signal)
@@ -532,14 +537,54 @@ class SmartPrintAgent:
     # --------------------------------------------------------------------------
     # Job Polling & Execution Lifecycle
     # --------------------------------------------------------------------------
+    def _normalize_queue_name(self, queue_name: Optional[str]) -> str:
+        tq = queue_name or self.cups.default_queue
+        if tq:
+            tq_lower = tq.lower()
+            if "pantum" in tq_lower:
+                return "PANTUM_M7100DW"
+            if "p1108" in tq_lower or "laserjet_p1108" in tq_lower:
+                return "HP_LaserJet_P1108"
+        return tq
+
+    def _get_queue_lock(self, queue_name: str) -> threading.Lock:
+        with self._scheduler_lock:
+            if queue_name not in self._queue_locks:
+                self._queue_locks[queue_name] = threading.Lock()
+            return self._queue_locks[queue_name]
+
+    def _get_busy_queues(self) -> list:
+        with self._scheduler_lock:
+            return list(self._active_jobs.keys())
+
+    def _run_job_with_printer_lock(self, job: Dict[str, Any], queue_name: str) -> None:
+        job_id = job["id"]
+        q_lock = self._get_queue_lock(queue_name)
+        with q_lock:
+            with self._scheduler_lock:
+                self._active_jobs[queue_name] = job_id
+            try:
+                self.execute_print_job(job)
+            except Exception as e:
+                logger.error(f"Worker thread exception for job {job_id} on {queue_name}: {e}")
+            finally:
+                with self._scheduler_lock:
+                    if self._active_jobs.get(queue_name) == job_id:
+                        del self._active_jobs[queue_name]
+                    self._worker_threads.pop(job_id, None)
+
     def fetch_and_process_jobs(self) -> None:
-        """Polls backend for active verified jobs assigned to this kiosk."""
+        """Polls backend for active verified jobs assigned to this kiosk and dispatches per-printer workers."""
         if not self.config.get("kiosk_id") or not self.config.get("device_token"):
             return
 
+        busy_queues = self._get_busy_queues()
         res = self.make_api_request(
             "/api/kiosk/poll-jobs",
-            payload={"kiosk_id": self.config["kiosk_id"]},
+            payload={
+                "kiosk_id": self.config["kiosk_id"],
+                "busy_queues": busy_queues,
+            },
             method="POST"
         )
         if not res.get("success"):
@@ -569,8 +614,21 @@ class SmartPrintAgent:
                     )
                     continue
 
-            # 2. Execute full durable print lifecycle
-            self.execute_print_job(job)
+            target_queue = self._normalize_queue_name(
+                job.get("cups_printer_name") or job.get("cups_queue_name") or self.cups.default_queue
+            )
+
+            with self._scheduler_lock:
+                if job_id in self._worker_threads and self._worker_threads[job_id].is_alive():
+                    continue
+                t = threading.Thread(
+                    target=self._run_job_with_printer_lock,
+                    args=(job, target_queue),
+                    name=f"printer-{target_queue}-{job_id}",
+                    daemon=True,
+                )
+                self._worker_threads[job_id] = t
+                t.start()
 
     def execute_print_job(self, job: Dict[str, Any]) -> None:
         """
@@ -709,12 +767,14 @@ class SmartPrintAgent:
             is_job_duplex = bool(job.get("is_duplex", False))
             backup_queue: Optional[str] = None
 
-            # Query all active discovered printers on kiosk
+            # Query all active discovered printers on kiosk (exclude busy queues in concurrent mode)
+            busy_set = set(q.lower() for q in self._get_busy_queues())
             discovered = self.cups.discover_all_printers()
             ready_printers = [
                 p for p in discovered
                 if p.get("cups_queue_name") != target_queue
                 and p.get("status") == "READY"
+                and (p.get("cups_queue_name") or "").lower() not in busy_set
             ]
 
             if is_job_color:
@@ -755,6 +815,8 @@ class SmartPrintAgent:
                 self.make_api_request("/api/kiosk/update-status", {
                     "job_id": job_id,
                     "status": "PROCESSING",
+                    "cups_queue_name": backup_queue,
+                    "retry_count": 1,
                     "message": f"Rerouted to backup queue '{backup_queue}' (Primary '{target_queue}' is {q_status})"
                 })
                 target_queue = backup_queue

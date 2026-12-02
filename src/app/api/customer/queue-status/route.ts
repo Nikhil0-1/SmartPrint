@@ -97,28 +97,30 @@ export async function GET(request: Request) {
 function getFriendlyStatusLabel(status: string, jobsAhead: number): string {
   switch (status) {
     case 'CREATED':
+    case 'UPLOAD_COMPLETE':
+      return 'Document uploaded';
     case 'PAYMENT_PENDING':
       return 'Waiting for payment confirmation';
     case 'PAYMENT_VERIFIED':
-      return 'Payment verified';
+      return 'Payment successful';
     case 'QUEUED':
-      return jobsAhead === 0 ? 'Your document is next in queue' : `Waiting for previous jobs to finish (${jobsAhead} ahead)`;
+      return jobsAhead === 0 ? 'Waiting for printer' : `Waiting for printer (${jobsAhead} ahead)`;
     case 'DISPATCHED':
     case 'ACKNOWLEDGED':
-      return 'Printer is preparing your document';
+      return 'Printer assigned';
     case 'DOWNLOADING':
     case 'PROCESSING':
-      return 'Printer is processing your job';
+      return 'Printer assigned — preparing document';
     case 'SUBMITTED_TO_CUPS':
     case 'PRINTING':
-      return 'Printing started';
+      return 'Printing in progress';
     case 'COMPLETED':
       return 'Printing completed';
     case 'PRINTER_OFFLINE':
       return 'Printer temporarily offline';
     case 'FAILED':
     case 'RECOVERY_REQUIRED':
-      return 'Print failed — assistance required';
+      return 'Printing failed — retrying or assistance required';
     case 'OUTCOME_UNCERTAIN':
       return 'Job sent to printer — please check if your document printed. Contact support if not.';
     case 'CANCELLED':

@@ -1,6 +1,13 @@
 import { NextResponse } from 'next/server';
 import { store } from '@/lib/store';
-import { dbClaimNextPrintJob, dbGetPrinter, dbSelectBestPrinterForJob } from '@/lib/db';
+import {
+  dbClaimNextPrintJob,
+  dbGetPrinter,
+  dbGetPrinters,
+  dbSelectBestPrinterForJob,
+  dbUpdatePrintJobConfig,
+  dbEnqueuePrintJob,
+} from '@/lib/db';
 import { isSupabaseConfigured } from '@/lib/supabase';
 import { authenticateDeviceRequest } from '@/lib/deviceAuth';
 
@@ -20,33 +27,92 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: true, jobs: [], maintenance_mode: true });
     }
 
-    // 3. ATOMIC FIFO QUEUE CLAIMING FROM DATABASE
-    const workerId = `worker_${kioskId}_${Date.now()}`;
-    const claimedJob = await dbClaimNextPrintJob(kioskId, workerId, 90);
+    // Parse optional busy_queues reported by Raspberry Pi concurrent workers
+    let busyQueues: Set<string> = new Set();
+    try {
+      const reqBody = await request.json();
+      if (Array.isArray(reqBody?.busy_queues)) {
+        busyQueues = new Set(reqBody.busy_queues.map((q: unknown) => String(q).toLowerCase()));
+      }
+    } catch {
+      // Body is optional
+    }
 
-    if (claimedJob) {
+    // 3. ATOMIC DUAL-PRINTER FIFO QUEUE CLAIMING FROM DATABASE
+    // Allows up to 1 concurrent job per idle READY printer on the kiosk
+    const kioskPrinters = await dbGetPrinters(undefined, kioskId);
+    const idleReadyPrinters = kioskPrinters.filter(
+      (p) => p.enabled && p.status === 'READY' && !busyQueues.has((p.cups_queue_name || '').toLowerCase())
+    );
+    const maxDispatch = Math.max(1, Math.min(idleReadyPrinters.length || 1, 4));
+    const workerId = `worker_${kioskId}_${Date.now()}`;
+    const dispatchedJobs: Record<string, unknown>[] = [];
+    const deferredJobIds: string[] = [];
+
+    for (let slot = 0; slot < maxDispatch; slot++) {
+      const claimedJob = await dbClaimNextPrintJob(kioskId, workerId, 90);
+      if (!claimedJob) break;
+
       let cupsQueueName = 'PANTUM_M7100DW';
       let resolvedPrinterId = claimedJob.printer_id;
-      if (resolvedPrinterId) {
-        const printer = await dbGetPrinter(resolvedPrinterId);
-        if (printer) {
-          cupsQueueName = printer.cups_queue_name;
-        }
-      } else {
-        // Fallback: resolve from Admin Routing Table (respects Color vs B&W routing)
-        const sel = await dbSelectBestPrinterForJob(
-          kioskId,
-          Boolean(claimedJob.is_color),
-          Boolean(claimedJob.is_duplex),
-          claimedJob.organization_id || undefined
+      let assignedPrinter = resolvedPrinterId ? await dbGetPrinter(resolvedPrinterId) : null;
+
+      if (assignedPrinter) {
+        cupsQueueName = assignedPrinter.cups_queue_name;
+      }
+
+      // Check if assigned printer is currently busy in a Pi worker thread or unavailable
+      const isAssignedBusy = busyQueues.has(cupsQueueName.toLowerCase());
+      const isAssignedUnavailable = !assignedPrinter || !assignedPrinter.enabled || ['OFFLINE', 'STOPPED', 'ERROR', 'PAPER_OUT', 'TONER_EMPTY'].includes(assignedPrinter.status);
+
+      if (isAssignedBusy || isAssignedUnavailable) {
+        // Look for an idle READY compatible printer on this kiosk for immediate load balancing
+        const isJobColor = Boolean(claimedJob.is_color);
+        const isJobDuplex = Boolean(claimedJob.is_duplex);
+        const idleCompatible = idleReadyPrinters.find(
+          (p) =>
+            !busyQueues.has((p.cups_queue_name || '').toLowerCase()) &&
+            (!isJobColor || p.supports_color) &&
+            (!isJobDuplex || p.supports_duplex)
         );
-        if (sel.printer) {
-          resolvedPrinterId = sel.printer.id;
-          cupsQueueName = sel.printer.cups_queue_name;
+
+        if (idleCompatible) {
+          resolvedPrinterId = idleCompatible.id;
+          cupsQueueName = idleCompatible.cups_queue_name;
+          await dbUpdatePrintJobConfig(claimedJob.id, { printer_id: idleCompatible.id });
+        } else if (isAssignedBusy) {
+          // Assigned printer is actively printing and no backup is idle:
+          // Keep job safely in persistent QUEUED state so it stays in FIFO order
+          await dbEnqueuePrintJob(claimedJob.id, claimedJob.printer_id || undefined);
+          deferredJobIds.push(claimedJob.id);
+          continue;
+        } else {
+          // Fallback to routing table selection
+          const sel = await dbSelectBestPrinterForJob(
+            kioskId,
+            isJobColor,
+            isJobDuplex,
+            claimedJob.organization_id || undefined
+          );
+          if (sel.printer && !busyQueues.has((sel.printer.cups_queue_name || '').toLowerCase())) {
+            resolvedPrinterId = sel.printer.id;
+            cupsQueueName = sel.printer.cups_queue_name;
+            await dbUpdatePrintJobConfig(claimedJob.id, { printer_id: sel.printer.id });
+          } else {
+            await dbEnqueuePrintJob(claimedJob.id, claimedJob.printer_id || undefined);
+            deferredJobIds.push(claimedJob.id);
+            continue;
+          }
         }
       }
 
-      const formattedJob = {
+      // Mark this queue as busy for remaining slots in this poll cycle
+      busyQueues.add(cupsQueueName.toLowerCase());
+      if (resolvedPrinterId) {
+        await dbUpdatePrintJobConfig(claimedJob.id, { printer_id: resolvedPrinterId });
+      }
+
+      dispatchedJobs.push({
         id: claimedJob.id,
         idempotency_key: claimedJob.idempotency_key,
         organization_id: claimedJob.organization_id,
@@ -63,11 +129,13 @@ export async function POST(request: Request) {
         paper_size: claimedJob.paper_size,
         status: 'DISPATCHED',
         signed_download_url: `/api/kiosk/download/${claimedJob.id}`,
-      };
+      });
+    }
 
+    if (dispatchedJobs.length > 0 || deferredJobIds.length > 0) {
       return NextResponse.json({
         success: true,
-        jobs: [formattedJob],
+        jobs: dispatchedJobs,
       });
     }
 

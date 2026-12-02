@@ -20,9 +20,12 @@ import {
   Sparkles,
   Minus,
   Plus,
+  Eye,
 } from 'lucide-react';
 import { Footer } from '@/components/Footer';
 import { DEFAULT_BRANDING, DEFAULT_PRICING } from '@/lib/constants';
+import DocumentThumbnail from '@/components/print/DocumentThumbnail';
+import DocumentPreviewModal from '@/components/print/DocumentPreviewModal';
 
 interface PrintAppContentProps {
   orgSlug?: string;
@@ -51,6 +54,7 @@ function PrintAppContent({ orgSlug: initialOrgSlug, kioskSlug: initialKioskSlug 
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [uploadStatusText, setUploadStatusText] = useState<string>('Fast Uploading & Counting Pages...');
   const [uploadError, setUploadError] = useState<string>('');
+  const [isPreviewOpen, setIsPreviewOpen] = useState<boolean>(false);
 
   // Print Configuration
   const [copies, setCopies] = useState<number>(1);
@@ -525,18 +529,38 @@ function PrintAppContent({ orgSlug: initialOrgSlug, kioskSlug: initialKioskSlug 
               </div>
             </div>
 
-            {/* File Info Bar */}
-            <div className="flex items-center gap-3 p-3.5 bg-slate-50 rounded-xl border border-slate-200">
-              <div className="w-10 h-10 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center shrink-0">
-                <FileText className="w-5 h-5" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-bold text-slate-900 truncate">{file?.name}</p>
-                <p className="text-[11px] text-slate-500">
+            {/* Blinkit-style Compact Document Attachment Card */}
+            <div className="flex items-center gap-3.5 p-3 bg-slate-50 rounded-xl border border-slate-200">
+              <DocumentThumbnail
+                file={file}
+                jobId={jobId}
+                sessionId={sessionToken || 'sess_default'}
+              />
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="text-xs sm:text-sm font-bold text-slate-900 truncate" title={file?.name}>
+                  {file?.name}
+                </p>
+                <p className="text-[11px] text-slate-500 font-medium">
                   {totalPages} {totalPages === 1 ? 'Page' : 'Pages'} detected
                 </p>
+                <button
+                  type="button"
+                  onClick={() => setIsPreviewOpen(true)}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-600 hover:text-blue-700 pt-0.5 transition-colors cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>View Preview</span>
+                </button>
               </div>
             </div>
+
+            <DocumentPreviewModal
+              isOpen={isPreviewOpen}
+              onClose={() => setIsPreviewOpen(false)}
+              file={file}
+              jobId={jobId}
+              sessionId={sessionToken || 'sess_default'}
+            />
 
             {/* Options Form */}
             <div className="space-y-4 text-xs">

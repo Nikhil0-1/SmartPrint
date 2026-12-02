@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { store } from '@/lib/store';
-import { dbGetPrintJob, dbUpdatePrintJobStatus, dbWriteSystemLog } from '@/lib/db';
+import { dbGetPrintJob, dbGetPrinters, dbUpdatePrintJobStatus, dbWriteSystemLog } from '@/lib/db';
 import { isSupabaseConfigured } from '@/lib/supabase';
 import { authenticateDeviceRequest, validateJobScope } from '@/lib/deviceAuth';
 import { isValidStatusTransition, isValidCompletionPrecondition } from '@/lib/jobLifecycle';
@@ -22,7 +22,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Invalid or missing JSON body' }, { status: 400 });
     }
 
-    const { job_id, status, cups_job_id, error_message, recovery_reason } = body;
+    const { job_id, status, cups_job_id, error_message, recovery_reason, cups_queue_name, retry_count } = body;
 
     if (!job_id || !status) {
       return NextResponse.json({ error: 'job_id and status are required' }, { status: 400 });
@@ -67,12 +67,26 @@ export async function POST(request: Request) {
       cleanupVerified = await permanentlyDeleteDocument(job_id);
     }
 
+    // Resolve reassigned printer_id if Pi failed over to a backup CUPS queue
+    let reassignedPrinterId: string | undefined;
+    if (cups_queue_name && isSupabaseConfigured()) {
+      const kioskPrinters = await dbGetPrinters(undefined, auth.kiosk.id);
+      const matched = kioskPrinters.find(
+        (p) => (p.cups_queue_name || '').toLowerCase() === String(cups_queue_name).toLowerCase()
+      );
+      if (matched) reassignedPrinterId = matched.id;
+    }
+
     // 6. Update authoritative database record
     await dbUpdatePrintJobStatus(
       job_id,
       targetStatus,
       error_message || recovery_reason,
-      cups_job_id
+      cups_job_id,
+      {
+        printerId: reassignedPrinterId,
+        retryCount: typeof retry_count === 'number' ? retry_count : undefined,
+      }
     );
 
     // Also update in-memory store for session synchronization

@@ -632,6 +632,60 @@ class TestMultiPrinterSystem(unittest.TestCase):
             self.assertIn("ColorModel=RGB", lp_calls[0])
             self.assertIn("print-color-mode=color", lp_calls[0])
 
+    def test_concurrent_dual_printer_execution_and_busy_queues(self):
+        """
+        Verify Scenario A & E: Two jobs assigned to Printer 1 and Printer 2 execute
+        concurrently in independent per-printer threads without global lock blocking,
+        and poll-jobs reports busy_queues accurately.
+        """
+        import threading
+        import time
+
+        agent = SmartPrintAgent(config=self.config)
+        started_order = []
+        overlap_detected = threading.Event()
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def fake_execute(job):
+            q = job.get("cups_queue_name")
+            started_order.append(q)
+            try:
+                barrier.wait()
+                overlap_detected.set()
+            except threading.BrokenBarrierError:
+                pass
+            time.sleep(0.05)
+
+        agent.execute_print_job = MagicMock(side_effect=fake_execute)
+        agent.make_api_request = MagicMock(return_value={
+            "success": True,
+            "data": {
+                "jobs": [
+                    {
+                        "id": "job_concurrent_A",
+                        "idempotency_key": "idemp_cA",
+                        "cups_queue_name": "PANTUM_M7100DW",
+                    },
+                    {
+                        "id": "job_concurrent_B",
+                        "idempotency_key": "idemp_cB",
+                        "cups_queue_name": "HP_LaserJet_P1108",
+                    },
+                ]
+            },
+        })
+
+        agent.fetch_and_process_jobs()
+        # Wait for both worker threads to finish
+        for t in list(agent._worker_threads.values()):
+            t.join(timeout=3.0)
+
+        self.assertTrue(overlap_detected.is_set(), "Both printers must execute simultaneously!")
+        self.assertEqual(len(started_order), 2)
+        # Verify busy_queues was included in poll-jobs payload
+        poll_payload = agent.make_api_request.call_args[1]["payload"]
+        self.assertIn("busy_queues", poll_payload)
+
 
 if __name__ == "__main__":
     unittest.main()

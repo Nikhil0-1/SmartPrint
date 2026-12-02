@@ -1751,16 +1751,31 @@ export async function dbUpdatePrintJobStatus(
   jobId: string,
   status: PrintJobStatus,
   errorMessage?: string,
-  cupsJobId?: number
+  cupsJobId?: number,
+  extra?: {
+    printerId?: string;
+    retryCount?: number;
+  }
 ): Promise<void> {
   if (!isConfigured()) return;
 
+  const now = new Date().toISOString();
   const updates: Record<string, unknown> = {
     status,
   };
-  if (errorMessage !== undefined) updates.error_message = errorMessage;
+  if (errorMessage !== undefined) {
+    updates.error_message = errorMessage;
+    if (['FAILED', 'RECOVERY_REQUIRED', 'OUTCOME_UNCERTAIN'].includes(status)) {
+      updates.failure_reason = errorMessage;
+    }
+  }
   if (cupsJobId !== undefined) updates.cups_job_id = cupsJobId;
-  if (status === 'COMPLETED') updates.completed_at = new Date().toISOString();
+  if (extra?.printerId) updates.printer_id = extra.printerId;
+  if (extra?.retryCount !== undefined) updates.retry_count = extra.retryCount;
+
+  if (status === 'DISPATCHED' || status === 'ACKNOWLEDGED') updates.assigned_at = now;
+  if (status === 'PRINTING') updates.printing_started_at = now;
+  if (status === 'COMPLETED') updates.completed_at = now;
 
   await supabaseAdmin
     .from('print_jobs')
@@ -1930,6 +1945,7 @@ export async function dbSelectBestPrinterForJob(
     return { printer: null, error: 'No ready printers available for this kiosk.' };
   }
 
+  const isReady = (p: DbPrinter) => p.status === 'READY';
   const isQueueable = (p: DbPrinter) => p.status === 'READY' || p.status === 'BUSY';
 
   // 1. Check Server-Side Routing Table for this kiosk
@@ -1937,27 +1953,36 @@ export async function dbSelectBestPrinterForJob(
   let chosen: DbPrinter | undefined;
 
   if (isColor) {
-    // A. Check Primary Color Printer
+    // A. Check Primary Color Printer (only prefer immediately if READY/idle)
     if (routing?.color_primary_printer_id) {
+      const primary = printers.find((p) => p.id === routing.color_primary_printer_id);
+      if (primary && isReady(primary) && (!isDuplex || primary.supports_duplex)) {
+        chosen = primary;
+      }
+    }
+
+    // B. Check Backup Color Printer (Immediate Load-Balancing / Failover when Primary is BUSY/offline)
+    if (!chosen && routing?.auto_backup_enabled && routing.color_backup_printer_id) {
+      const backup = printers.find((p) => p.id === routing.color_backup_printer_id);
+      if (backup && backup.supports_color && isReady(backup) && (!isDuplex || backup.supports_duplex)) {
+        chosen = backup;
+      }
+    }
+
+    // C. Any idle READY Color printer on this kiosk
+    if (!chosen) {
+      chosen = printers.find((p) => p.supports_color && isReady(p) && (!isDuplex || p.supports_duplex));
+    }
+
+    // D. If all compatible Color printers are BUSY, queue on Primary (or any BUSY Color printer) in FIFO order
+    if (!chosen && routing?.color_primary_printer_id) {
       const primary = printers.find((p) => p.id === routing.color_primary_printer_id);
       if (primary && isQueueable(primary) && (!isDuplex || primary.supports_duplex)) {
         chosen = primary;
       }
     }
-
-    // B. Check Backup Color Printer (Failover)
-    if (!chosen && routing?.auto_backup_enabled && routing.color_backup_printer_id) {
-      const backup = printers.find((p) => p.id === routing.color_backup_printer_id);
-      if (backup && backup.supports_color && isQueueable(backup) && (!isDuplex || backup.supports_duplex)) {
-        chosen = backup;
-      }
-    }
-
-    // C. Any ready/busy Color printer on this kiosk (prefer READY first)
     if (!chosen) {
-      chosen =
-        printers.find((p) => p.supports_color && p.status === 'READY' && (!isDuplex || p.supports_duplex)) ||
-        printers.find((p) => p.supports_color && isQueueable(p) && (!isDuplex || p.supports_duplex));
+      chosen = printers.find((p) => p.supports_color && isQueueable(p) && (!isDuplex || p.supports_duplex));
     }
 
     if (!chosen) {
@@ -1970,33 +1995,42 @@ export async function dbSelectBestPrinterForJob(
     }
   } else {
     // Monochrome print job
-    // A. Check Primary B&W Printer
+    // A. Check Primary B&W Printer (only prefer immediately if READY/idle)
     if (routing?.bw_primary_printer_id) {
+      const primary = printers.find((p) => p.id === routing.bw_primary_printer_id);
+      if (primary && isReady(primary) && (!isDuplex || primary.supports_duplex)) {
+        chosen = primary;
+      }
+    }
+
+    // B. Check Backup B&W Printer (Immediate Load-Balancing when Primary is BUSY/offline)
+    if (!chosen && routing?.auto_backup_enabled && routing.bw_backup_printer_id) {
+      const backup = printers.find((p) => p.id === routing.bw_backup_printer_id);
+      if (backup && isReady(backup) && (!isDuplex || backup.supports_duplex)) {
+        chosen = backup;
+      }
+    }
+
+    // C. Any idle READY B&W printer
+    if (!chosen) {
+      chosen = printers.find((p) => !p.supports_color && isReady(p) && (!isDuplex || p.supports_duplex));
+    }
+
+    // D. Safe Color fallback for B&W job (if Color printer is READY and B&W printers are busy/offline)
+    if (!chosen) {
+      chosen = printers.find((p) => isReady(p) && (!isDuplex || p.supports_duplex));
+    }
+
+    // E. If all compatible printers are BUSY, queue on Primary (or any BUSY printer) in FIFO order
+    if (!chosen && routing?.bw_primary_printer_id) {
       const primary = printers.find((p) => p.id === routing.bw_primary_printer_id);
       if (primary && isQueueable(primary) && (!isDuplex || primary.supports_duplex)) {
         chosen = primary;
       }
     }
-
-    // B. Check Backup B&W Printer (Failover)
-    if (!chosen && routing?.auto_backup_enabled && routing.bw_backup_printer_id) {
-      const backup = printers.find((p) => p.id === routing.bw_backup_printer_id);
-      if (backup && isQueueable(backup) && (!isDuplex || backup.supports_duplex)) {
-        chosen = backup;
-      }
-    }
-
-    // C. Any ready/busy B&W printer (prefer READY first)
     if (!chosen) {
       chosen =
-        printers.find((p) => !p.supports_color && p.status === 'READY' && (!isDuplex || p.supports_duplex)) ||
-        printers.find((p) => !p.supports_color && isQueueable(p) && (!isDuplex || p.supports_duplex));
-    }
-
-    // D. Safe Color fallback for B&W job (Color printer can safely print monochrome)
-    if (!chosen) {
-      chosen =
-        printers.find((p) => p.status === 'READY' && (!isDuplex || p.supports_duplex)) ||
+        printers.find((p) => !p.supports_color && isQueueable(p) && (!isDuplex || p.supports_duplex)) ||
         printers.find((p) => isQueueable(p) && (!isDuplex || p.supports_duplex));
     }
 

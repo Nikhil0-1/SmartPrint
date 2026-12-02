@@ -930,6 +930,7 @@ function AdminDashboardContent({
               printers={adminData?.printers || []}
               kiosks={adminData?.kiosks || []}
               routings={adminData?.routings || []}
+              jobs={adminData?.jobs || []}
               onRefresh={fetchAdminData}
               showToast={showToast}
               getAuthHeaders={getAuthHeaders}
@@ -1189,6 +1190,39 @@ function AdminDashboardContent({
                               className="px-2.5 py-1 bg-emerald-600 text-white rounded font-bold text-[10px]"
                             >
                               Simulate Print
+                            </button>
+                          )}
+                          {['FAILED', 'RECOVERY_REQUIRED', 'OUTCOME_UNCERTAIN'].includes(job.status) && (
+                            <button
+                              onClick={async () => {
+                                const force =
+                                  job.status === 'OUTCOME_UNCERTAIN'
+                                    ? window.confirm(
+                                        `Job ${job.id} is OUTCOME_UNCERTAIN (may have printed). Confirm physically before retrying?`
+                                      )
+                                    : false;
+                                if (job.status === 'OUTCOME_UNCERTAIN' && !force) return;
+                                try {
+                                  const headers = await getAuthHeaders();
+                                  const res = await fetch('/api/admin/jobs/retry', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json', ...headers },
+                                    body: JSON.stringify({ job_id: job.id, force_reprint_confirmed: force }),
+                                  });
+                                  const data = await res.json();
+                                  if (res.ok && data.success) {
+                                    showToast(`Job ${job.id} re-queued for printing (Retry #${data.retry_count})`);
+                                    fetchAdminData();
+                                  } else {
+                                    showToast(data.error || 'Retry failed', 'error');
+                                  }
+                                } catch (err: any) {
+                                  showToast(err.message || 'Retry request failed', 'error');
+                                }
+                              }}
+                              className="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded font-bold text-[10px]"
+                            >
+                              Retry Job
                             </button>
                           )}
                         </td>

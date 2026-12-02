@@ -31,6 +31,7 @@ interface MultiPrinterManagerProps {
   printers: any[];
   kiosks: any[];
   routings?: any[];
+  jobs?: any[];
   onRefresh: () => void;
   showToast: (message: string, type?: 'success' | 'error') => void;
   getAuthHeaders: () => Promise<Record<string, string>>;
@@ -40,6 +41,7 @@ export default function MultiPrinterManager({
   printers,
   kiosks,
   routings = [],
+  jobs = [],
   onRefresh,
   showToast,
   getAuthHeaders,
@@ -587,6 +589,69 @@ export default function MultiPrinterManager({
                     </div>
                   </div>
                 )}
+
+                {/* LIVE QUEUE & HEALTH TELEMETRY */}
+                {(() => {
+                  const pJobs = (jobs || []).filter((j: any) => j.printer_id === printer.id);
+                  const activeJob = pJobs.find((j: any) =>
+                    ['DISPATCHED', 'ACKNOWLEDGED', 'DOWNLOADING', 'PROCESSING', 'SUBMITTED_TO_CUPS', 'PRINTING'].includes(j.status)
+                  );
+                  const queueLen = pJobs.filter((j: any) => j.status === 'QUEUED').length;
+                  const completedCount = pJobs.filter((j: any) => j.status === 'COMPLETED').length;
+                  const failedCount = pJobs.filter((j: any) =>
+                    ['FAILED', 'RECOVERY_REQUIRED', 'OUTCOME_UNCERTAIN'].includes(j.status)
+                  ).length;
+                  const lastSuccess = pJobs.find((j: any) => j.status === 'COMPLETED');
+                  const kioskRoute = (routings || []).find((r: any) => r.kiosk_id === printer.kiosk_id);
+                  const roles: string[] = [];
+                  if (kioskRoute?.bw_primary_printer_id === printer.id) roles.push('B&W Primary');
+                  if (kioskRoute?.bw_backup_printer_id === printer.id) roles.push('B&W Secondary');
+                  if (kioskRoute?.color_primary_printer_id === printer.id) roles.push('Color Primary');
+                  if (kioskRoute?.color_backup_printer_id === printer.id) roles.push('Color Secondary');
+
+                  return (
+                    <div className="space-y-2 pt-1">
+                      {roles.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {roles.map((role) => (
+                            <span
+                              key={role}
+                              className="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                            >
+                              {role}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div className="grid grid-cols-4 gap-2 text-center bg-white border border-slate-200 rounded-xl p-2 text-[11px]">
+                        <div>
+                          <span className="text-[10px] text-slate-400 block">Current Job</span>
+                          <span className="font-mono font-bold text-slate-800 truncate block">
+                            {activeJob ? activeJob.id.slice(-7) : 'Idle'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-slate-400 block">Queue</span>
+                          <span className="font-bold text-blue-600">{queueLen}</span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-slate-400 block">Completed</span>
+                          <span className="font-bold text-emerald-600">{completedCount}</span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-slate-400 block">Failed</span>
+                          <span className="font-bold text-rose-600">{failedCount}</span>
+                        </div>
+                      </div>
+                      {lastSuccess && (
+                        <div className="text-[10px] text-slate-500 flex items-center justify-between px-1">
+                          <span>Last Success: <span className="font-mono font-semibold text-slate-700">{lastSuccess.id}</span></span>
+                          <span>{new Date(lastSuccess.completed_at || lastSuccess.created_at).toLocaleTimeString()}</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* TELEMETRY & ID DETAILS */}
                 <div className="grid grid-cols-2 gap-2 text-[11px] text-slate-600 pt-1 border-t border-slate-100">
