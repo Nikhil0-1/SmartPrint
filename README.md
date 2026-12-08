@@ -3,7 +3,7 @@
 
 > **SCAN. UPLOAD. PAY. PRINT.**  
 > *Smart Campus Printing, Made Simple.*  
-> **Powered by Nikhil** | **For Enquiry & Support: 9006496970**
+> **Powered by Nikhil & Sakshi** | **For Enquiry & Support: 9006496970**
 
 ---
 
@@ -160,5 +160,5 @@ Open in browser:
 
 For questions, campus kiosk deployments, or technical support:
 - **Phone / WhatsApp**: 9006496970
-- **Lead Developer**: Nikhil
+- **Lead Developer**: Nikhil & Sakshi
 - **Institution**: GITAM
